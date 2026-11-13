@@ -1,0 +1,1308 @@
+﻿
+========== app.py ==========
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Khaled AI Creative Studio - ظ†ظ‚ط·ط© ط§ظ„طھط´ط؛ظٹظ„ ط§ظ„ط±ط¦ظٹط³ظٹط© (ظˆط¶ط¹ ط§ظ„طھط·ظˆظٹط±)."""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from khaled_studio.main import main
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+========== run.bat ==========
+@echo off
+chcp 65001 >nul
+cd /d %~dp0
+python app.py
+if errorlevel 1 pause
+
+
+========== requirements.txt ==========
+PySide6>=6.6.0,<7
+opencv-python>=4.8.0
+mediapipe>=0.10.9
+numpy>=1.24,<2.2
+pyqtgraph>=0.13.3
+PyOpenGL>=3.1.7
+pyinstaller>=6.0
+
+
+========== khaled_studio\main.py ==========
+
+# -*- coding: utf-8 -*-
+"""ط§ظ„ظˆط§ط¬ظ‡ط© ط§ظ„ط±ط¦ظٹط³ظٹط©: ظ…ظ†ط·ظ‚طھط§ظ† - ط§ظ„ظƒط§ظ…ظٹط±ط§/ط£ظ†ط§طŒ ظˆظ…ط³ط§ط­ط© ط§ظ„ط¥ط¨ط¯ط§ط¹."""
+
+import os
+import json
+
+from PySide6.QtCore import Qt, QTimer, QSize, QSettings
+from PySide6.QtGui import (
+    QAction, QPixmap, QImage, QIcon, QPainter,
+    QColor, QFont, QPalette
+)
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QSplitter, QHBoxLayout,
+    QVBoxLayout, QToolBar, QPushButton, QColorDialog, QComboBox,
+    QLabel, QSlider, QFileDialog, QMessageBox, QDialog,
+    QLineEdit, QListWidget, QTabWidget, QCheckBox,
+    QDialogButtonBox, QGraphicsView, QGraphicsScene
+)
+
+from .canvas import DrawingCanvas
+from .camera import CameraThread
+from .gestures import DEFAULT_BINDINGS
+from .three_d import Scene3D
+from .names import render_name
+from .audio import AudioManager
+from .plugins import PluginManager
+from . import assets_manager
+
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_TITLE = "Khaled AI Creative Studio"
+
+
+class VideoLabel(QLabel):
+    def __init__(self):
+        super().__init__("ط´ط؛ظ‘ظ„ ط§ظ„ظƒط§ظ…ظٹط±ط§ ظ„ط¨ط¯ط، ط§ظ„ط±ط³ظ… ط¨ط§ظ„ط¥ظٹظ…ط§ط،ط§طھ")
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(320, 240)
+        self.setStyleSheet(
+            "background:#0a0e1a;color:#8aa;border-radius:10px;"
+        )
+
+    def show_frame(self, rgb):
+        h, w, _ = rgb.shape
+        img = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888)
+        pm = QPixmap.fromImage(img).scaled(
+            self.size(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation
+        )
+        self.setPixmap(pm)
+
+
+class NameDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ط§ظ„ظƒطھط§ط¨ط© ظˆط§ظ„ط²ط®ط±ظپط© ط§ظ„ط°ظƒظٹط©")
+        self.setMinimumSize(760, 560)
+
+        lay = QVBoxLayout(self)
+        row = QHBoxLayout()
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText(
+            "ط§ظƒطھط¨ ط£ظٹ ط§ط³ظ… (ط®ط§ظ„ط¯طŒ ظ…ط­ظ…ط¯طŒ Khaled...)"
+        )
+
+        self.style_combo = QComboBox()
+        self.style_combo.addItems([
+            "gold: ط°ظ‡ط¨ظٹ ظپط§ط®ط±",
+            "silver: ظپط¶ظٹ",
+            "neon: ظ†ظٹظˆظ† ظ…ط¶ظٹط،",
+            "rose: ظˆط±ط¯ظٹ ط±ظˆظ…ط§ظ†ط³ظٹ",
+            "space: ظپط¶ط§ط¦ظٹ"
+        ])
+
+        gen = QPushButton("طھظˆظ„ظٹط¯ ط§ظ„طھطµظ…ظٹظ…")
+        gen.clicked.connect(self.generate)
+
+        row.addWidget(self.name_edit, 2)
+        row.addWidget(self.style_combo, 1)
+        row.addWidget(gen)
+        lay.addLayout(row)
+
+        self.preview = QLabel("")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet(
+            "background:#11182b;border-radius:12px;"
+        )
+        lay.addWidget(self.preview, 1)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+        self._pm = None
+
+    def generate(self):
+        name = self.name_edit.text().strip()
+
+        if not name:
+            QMessageBox.warning(self, "طھظ†ط¨ظٹظ‡", "ط§ظƒطھط¨ ط§ط³ظ…ظ‹ط§ ط£ظˆظ„ظ‹ط§")
+            return
+
+        style = self.style_combo.currentText().split(":")[0]
+        self._pm = render_name(name, style)
+
+        self.preview.setPixmap(
+            self._pm.scaled(
+                self.preview.size() * 0.95,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation
+            )
+        )
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ط§ظ„ظ‡ظˆظٹط© ظˆط§ظ„ط­ظ‚ظˆظ‚")
+        self.setMinimumSize(520, 640)
+
+        lay = QVBoxLayout(self)
+
+        photo_path = os.path.join(BASE, "assets", "images", "khaled.jpg")
+
+        if os.path.exists(photo_path):
+            pm = QPixmap(photo_path).scaled(
+                300, 300,
+                Qt.KeepAspectRatioByExpanding,
+                Qt.SmoothTransformation
+            )
+
+            lbl = QLabel()
+            lbl.setPixmap(pm)
+            lbl.setFixedSize(300, 300)
+            lbl.setStyleSheet(
+                "border-radius:150px;border:3px solid #e63946;"
+            )
+            lay.addWidget(lbl, alignment=Qt.AlignCenter)
+
+        t = QLabel("Khaled AI Creative Studio")
+        t.setStyleSheet(
+            "font-size:26px;font-weight:900;color:#e63946;"
+        )
+        t.setAlignment(Qt.AlignCenter)
+
+        sub = QLabel(
+            "آ© 2026 ط¬ظ…ظٹط¹ ط§ظ„ط­ظ‚ظˆظ‚ ظ…ط­ظپظˆط¸ط© ظ„ظ„ظ…ظ‡ظ†ط¯ط³ ط®ط§ظ„ط¯ ط³ظ„ظ…ط§ظ†.\n"
+            "ط±ظ‚ظ… ط§ظ„طھظˆط§طµظ„: 783701365"
+        )
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setStyleSheet(
+            "font-size:15px;color:#dde;line-height:1.8;"
+        )
+
+        lay.addWidget(t)
+        lay.addWidget(sub)
+
+
+class GestureDialog(QDialog):
+    def __init__(self, parent=None, bindings=None):
+        super().__init__(parent)
+        self.setWindowTitle("طھط®طµظٹطµ ط§ظ„ط¥ظٹظ…ط§ط،ط§طھ")
+
+        if bindings is None:
+            bindings = DEFAULT_BINDINGS
+
+        lay = QVBoxLayout(self)
+        self.rows = {}
+
+        gestures = [
+            ("draw", "ط¥طµط¨ط¹ ظˆط§ط­ط¯ = ط±ط³ظ…"),
+            ("pinch", "ظ‚ط±طµ ط§ظ„ط¥طµط¨ط¹ = طھط­ط¯ظٹط¯"),
+            ("peace", "ط¥طµط¨ط¹ط§ظ† = طھط؛ظٹظٹط± ط§ظ„ظ„ظˆظ†"),
+            ("fist", "ظ‚ط¨ط¶ط© = ظ…ط³ط­ ط¢ط®ط± ط®ط·"),
+            ("palm", "ظƒظپ ظ…ظپطھظˆط­ = طھط­ط±ظٹظƒ")
+        ]
+
+        for g, label in gestures:
+            e = QLineEdit(bindings.get(g, ""))
+            self.rows[g] = e
+            lay.addWidget(QLabel(label))
+            lay.addWidget(e)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1400, 850)
+
+        self.settings = QSettings(
+            "KhaledSalman",
+            "KhaledAICreativeStudio"
+        )
+
+        self.audio = AudioManager()
+        self.audio.load()
+
+        self.bindings = dict(DEFAULT_BINDINGS)
+        self.cam = None
+        self._air_drawing = False
+
+        splitter = QSplitter(Qt.Horizontal)
+
+        # ط§ظ„ط¬ظ‡ط© ط§ظ„ط£ظˆظ„ظ‰: ط£ظ†ط§ ظˆط§ظ„ظƒط§ظ…ظٹط±ط§
+        left = QWidget()
+        ll = QVBoxLayout(left)
+
+        self.video = VideoLabel()
+        self.cam_status = QLabel("ط§ظ„ظƒط§ظ…ظٹط±ط§ ظ…طھظˆظ‚ظپط©")
+        self.cam_status.setStyleSheet("color:#ffb703;")
+
+        btnrow = QHBoxLayout()
+        self.btn_cam = QPushButton("طھط´ط؛ظٹظ„ ط§ظ„ظƒط§ظ…ظٹط±ط§")
+        self.btn_cam.clicked.connect(self.toggle_camera)
+        btnrow.addWidget(self.btn_cam)
+
+        ll.addWidget(self.video, 1)
+        ll.addLayout(btnrow)
+        ll.addWidget(self.cam_status)
+
+        # ط§ظ„ط¬ظ‡ط© ط§ظ„ط«ط§ظ†ظٹط©: ظ…ط³ط§ط­ط© ط§ظ„ط¥ط¨ط¯ط§ط¹
+        right = QWidget()
+        rl = QVBoxLayout(right)
+
+        self.tabs = QTabWidget()
+        self.canvas = DrawingCanvas()
+        self.scene3d = Scene3D()
+        self.library = self._build_library()
+
+        self.tabs.addTab(self.canvas, "ط§ظ„ط±ط³ظ…")
+        self.tabs.addTab(self.scene3d, "ط§ظ„ظ…ط¬ط³ظ…ط§طھ 3D")
+        self.tabs.addTab(self.library, "ط§ظ„ظ…ظƒطھط¨ط©")
+
+        rl.addWidget(self.tabs, 1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setSizes([480, 920])
+
+        self.setCentralWidget(splitter)
+
+        self._build_toolbar()
+        self._build_menus()
+        self._load_plugins()
+
+    # ---------- ط§ظ„ظ…ظƒطھط¨ط© ----------
+    def _build_library(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        row = QHBoxLayout()
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("ط§ط¨ط­ط« ظپظٹ ط§ظ„ظ…ظƒطھط¨ط©...")
+        self.search_edit.textChanged.connect(self._fill_library)
+
+        self.cat_combo = QComboBox()
+        self.cat_combo.addItem("ظƒظ„ ط§ظ„ظپط¦ط§طھ")
+
+        for c in assets_manager.CATEGORIES.values():
+            self.cat_combo.addItem(c["title_ar"])
+
+        self.cat_combo.currentIndexChanged.connect(
+            self._fill_library
+        )
+
+        row.addWidget(self.search_edit, 2)
+        row.addWidget(self.cat_combo, 1)
+
+        self.listw = QListWidget()
+        self.listw.itemDoubleClicked.connect(self._use_item)
+
+        lay.addLayout(row)
+        lay.addWidget(self.listw)
+
+        self._fill_library()
+        return w
+
+    def _fill_library(self):
+        self.listw.clear()
+
+        items = assets_manager.search(self.search_edit.text())
+        ci = self.cat_combo.currentIndex()
+
+        if ci > 0:
+            cat_ar = self.cat_combo.currentText()
+            items = [
+                i for i in items
+                if i["category_ar"] == cat_ar
+            ]
+
+        count = len(items)
+
+        for it in items:
+            self.listw.addItem(
+                f"ًںژ¨ [{it['category_ar']}] {it['name']}"
+            )
+
+        total = (
+            assets_manager.count_items()
+            + len(assets_manager.load_external_designs())
+        )
+
+        self.listw.addItem(
+            f"â€” ط§ظ„ط¹ط¯ط¯ ط§ظ„ظ…ط¹ط±ظˆط¶: {count} | "
+            f"ط§ظ„ط¥ط¬ظ…ط§ظ„ظٹ ط§ظ„ظپط¹ظ„ظٹ ط§ظ„ط­ط§ظ„ظٹ: {total} "
+            f"(ظ‚ط§ط¨ظ„ط© ظ„ظ„طھظˆط³ط¹ ط¯ظˆظ† ط­ط¯) â€”"
+        )
+
+    def _use_item(self, item):
+        txt = item.text()
+
+        if "ظ‚ظ„ط¨" in txt:
+            self.canvas.set_tool("heart")
+            self.tabs.setCurrentWidget(self.canvas)
+
+        elif "ظ†ط¬ظ…ط©" in txt:
+            self.canvas.set_tool("star")
+            self.tabs.setCurrentWidget(self.canvas)
+
+        elif (
+            "ظˆط±ط¯" in txt or "ط²ظ‡ط±" in txt
+            or "ظٹط§ط³ظ…ظٹظ†" in txt or "طھظˆظ„ظٹط¨" in txt
+        ):
+            self.canvas.set_tool("flower")
+            self.tabs.setCurrentWidget(self.canvas)
+
+        elif "ظ…ظ†ط²ظ„" in txt or "ظ‚طµط±" in txt:
+            self.canvas.set_tool("house")
+            self.tabs.setCurrentWidget(self.canvas)
+
+        elif "ظƒط±ط©" in txt or "ظ…ظƒط¹ط¨" in txt or "ظ‡ط±ظ…" in txt:
+            self.tabs.setCurrentWidget(self.scene3d)
+
+        self.audio.play()
+
+    # ---------- ط§ظ„ط´ط±ظٹط· ----------
+    def _build_toolbar(self):
+        tb = QToolBar("ط£ط¯ظˆط§طھ")
+        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.addToolBar(tb)
+
+        def add(txt, fn):
+            a = QAction(txt, self)
+            a.triggered.connect(fn)
+            tb.addAction(a)
+            return a
+
+        add("ظ‚ظ„ظ…", lambda: self.canvas.set_tool("pen"))
+        add("ط®ط·", lambda: self.canvas.set_tool("line"))
+        add("ظ…ط³طھط·ظٹظ„", lambda: self.canvas.set_tool("rect"))
+        add("ط¯ط§ط¦ط±ط©", lambda: self.canvas.set_tool("circle"))
+        add("ظ‚ظ„ط¨", lambda: self.canvas.set_tool("heart"))
+        add("ظ†ط¬ظ…ط©", lambda: self.canvas.set_tool("star"))
+        add("ط²ظ‡ط±ط©", lambda: self.canvas.set_tool("flower"))
+        add("ظ…ظ†ط²ظ„", lambda: self.canvas.set_tool("house"))
+        add("ظ…ط³ظ‘ط§ط­ط©", lambda: self.canvas.set_tool("erase"))
+        add("طھط±ط§ط¬ط¹", self.canvas.undo)
+        add("ظ…ط³ط­ ط§ظ„ظƒظ„", self.canvas.clear)
+        add("ظ„ظˆظ†", self.pick_color)
+
+        self.size_slider = QSlider(Qt.Horizontal)
+        self.size_slider.setRange(1, 30)
+        self.size_slider.setValue(4)
+        self.size_slider.valueChanged.connect(
+            lambda v: setattr(self.canvas, "brush_size", v)
+        )
+        tb.addWidget(self.size_slider)
+
+    def _build_menus(self):
+        m = self.menuBar()
+
+        filem = m.addMenu("ظ…ظ„ظپ")
+
+        a = QAction("ط­ظپط¸ ط§ظ„ظ…ط´ط±ظˆط¹...", self)
+        a.triggered.connect(self.save_project)
+        filem.addAction(a)
+
+        a = QAction("ظپطھط­ ظ…ط´ط±ظˆط¹...", self)
+        a.triggered.connect(self.open_project)
+        filem.addAction(a)
+
+        a = QAction("طھطµط¯ظٹط± PNG...", self)
+        a.triggered.connect(self.export_png)
+        filem.addAction(a)
+
+        filem.addSeparator()
+
+        a = QAction("ط®ط±ظˆط¬", self)
+        a.triggered.connect(self.close)
+        filem.addAction(a)
+
+        toolm = m.addMenu("ط£ط¯ظˆط§طھ")
+
+        a = QAction("ظƒطھط§ط¨ط© ط§ط³ظ… ظ…ط²ط®ط±ظپ...", self)
+        a.triggered.connect(self.name_dialog)
+        toolm.addAction(a)
+
+        a = QAction("ط¥ط¶ط§ظپط© ظ†طµ ط¹ظ„ظ‰ ط§ظ„ظ„ظˆط­ط©...", self)
+        a.triggered.connect(self.add_text)
+        toolm.addAction(a)
+
+        setm = m.addMenu("ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ")
+
+        self.chk_sound = QCheckBox("طھظپط¹ظٹظ„ ط§ظ„ط£طµظˆط§طھ")
+        self.chk_sound.setChecked(True)
+        self.chk_sound.toggled.connect(self.audio.set_enabled)
+
+        setm.addAction("طھظپط¹ظٹظ„ ط§ظ„ط£طµظˆط§طھ").triggered.connect(
+            lambda: self.audio.set_enabled(not self.audio.enabled)
+        )
+        setm.addAction("ظ…ط³طھظˆظ‰ ط§ظ„طµظˆطھ").triggered.connect(self.set_volume)
+        setm.addAction("طھط®طµظٹطµ ط§ظ„ط¥ظٹظ…ط§ط،ط§طھ...").triggered.connect(
+            self.gesture_dialog
+        )
+        setm.addAction("ط§ط®طھظٹط§ط± ط§ظ„ظƒط§ظ…ظٹط±ط§...").triggered.connect(
+            self.pick_camera
+        )
+
+        helpm = m.addMenu("ظ…ط³ط§ط¹ط¯ط©")
+        helpm.addAction("ط­ظˆظ„ / ط§ظ„ط­ظ‚ظˆظ‚").triggered.connect(
+            lambda: AboutDialog(self).exec()
+        )
+
+    # ---------- ظƒط§ظ…ظٹط±ط§ ----------
+    def toggle_camera(self):
+        if self.cam and self.cam.isRunning():
+            self.cam.stop()
+            self.btn_cam.setText("طھط´ط؛ظٹظ„ ط§ظ„ظƒط§ظ…ظٹط±ط§")
+            return
+
+        idx = int(self.settings.value("camera_index", 0))
+        self.cam = CameraThread(idx)
+
+        self.cam.frame_ready.connect(self.video.show_frame)
+
+        self.cam.hand_detected.connect(
+            lambda f: self.cam_status.setText(
+                "ط§ظ„ظٹط¯ ظ…ط±طµظˆط¯ط© - ط§ط±ط³ظ… ط¨ط¥طµط¨ط¹ظƒ"
+                if f else "ط£ط¸ظ‡ط± ظٹط¯ظƒ ط£ظ…ط§ظ… ط§ظ„ظƒط§ظ…ظٹط±ط§"
+            )
+        )
+
+        self.cam.gesture.connect(self.on_gesture)
+
+        self.cam.error.connect(
+            lambda msg: (
+                self.cam_status.setText(msg),
+                QMessageBox.warning(self, "ط§ظ„ظƒط§ظ…ظٹط±ط§", msg)
+            )
+        )
+
+        self.cam.start()
+        self.btn_cam.setText("ط¥ظٹظ‚ط§ظپ ط§ظ„ظƒط§ظ…ظٹط±ط§")
+
+    def on_gesture(self, g):
+        if g == "draw":
+            self._air_drawing = True
+
+        elif g == "fist":
+            self.canvas.undo()
+            self._air_drawing = False
+
+        elif g == "peace":
+            colors = [
+                "#e63946", "#2a9d8f", "#e9c46a",
+                "#4361ee", "#f72585", "#ffd700"
+            ]
+
+            current = self.canvas.color.name()
+
+            i = (
+                (colors.index(current) + 1) % len(colors)
+                if current in colors else 0
+            )
+
+            self.canvas.set_color(colors[i])
+
+        elif g == "pinch" or g == "palm":
+            if self._air_drawing:
+                self.canvas.finish_air_stroke()
+                self._air_drawing = False
+
+        if not self.cam:
+            return
+
+        try:
+            self.cam.fingertip.disconnect()
+        except Exception:
+            pass
+
+        self.cam.fingertip.connect(self._air_point)
+
+    def _air_point(self, p):
+        if self._air_drawing:
+            self.canvas.add_point_from_air(*p)
+
+    def pick_camera(self):
+        from PySide6.QtWidgets import QInputDialog
+
+        i, ok = QInputDialog.getInt(
+            self,
+            "ط§ظ„ظƒط§ظ…ظٹط±ط§",
+            "ط±ظ‚ظ… ط§ظ„ظƒط§ظ…ظٹط±ط§ (0 = ط§ظ„ط§ظپطھط±ط§ط¶ظٹط©):",
+            0, 0, 8
+        )
+
+        if ok:
+            self.settings.setValue("camera_index", i)
+
+    # ---------- ظˆط¸ط§ط¦ظپ ----------
+    def pick_color(self):
+        c = QColorDialog.getColor()
+        if c.isValid():
+            self.canvas.set_color(c)
+
+    def set_volume(self):
+        from PySide6.QtWidgets import QInputDialog
+
+        v, ok = QInputDialog.getDouble(
+            self, "ط§ظ„طµظˆطھ", "ط§ظ„ظ…ط³طھظˆظ‰ (0-1):",
+            self.audio.volume, 0, 1, 2
+        )
+
+        if ok:
+            self.audio.set_volume(v)
+
+    def gesture_dialog(self):
+        d = GestureDialog(self, self.bindings)
+
+        if d.exec():
+            self.bindings = {
+                g: e.text()
+                for g, e in d.rows.items()
+            }
+
+    def name_dialog(self):
+        d = NameDialog(self)
+
+        if d.exec() and d._pm is not None:
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "ط­ظپط¸ طھطµظ…ظٹظ… ط§ظ„ط§ط³ظ…",
+                "name_art.png",
+                "PNG (*.png)"
+            )
+
+            if path:
+                d._pm.save(path)
+
+    def add_text(self):
+        from PySide6.QtWidgets import QInputDialog
+
+        t, ok = QInputDialog.getText(
+            self, "ظ†طµ", "ط§ظƒطھط¨ ط§ظ„ظ†طµ:"
+        )
+
+        if ok and t:
+            self.canvas.set_color("#ffd700")
+            self.canvas.add_text(80, 120, t)
+
+    def save_project(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "ط­ظپط¸", "project.kai", "KAI (*.kai)"
+        )
+
+        if not path:
+            return
+
+        data = {
+            "strokes": [
+                {
+                    "points": [
+                        [p.x(), p.y()] for p in s["points"]
+                    ],
+                    "color": s["color"].name(),
+                    "width": s["width"],
+                    "tool": s["tool"],
+                    "shape": None
+                }
+                for s in self.canvas.strokes
+            ]
+        }
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def open_project(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "ظپطھط­", "", "KAI (*.kai)"
+        )
+
+        if not path:
+            return
+
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+
+        from PySide6.QtCore import QPointF
+
+        self.canvas.strokes = [
+            {
+                "points": [
+                    QPointF(*p) for p in s["points"]
+                ],
+                "color": QColor(s["color"]),
+                "width": s["width"],
+                "tool": s["tool"]
+            }
+            for s in data["strokes"]
+        ]
+
+        self.canvas.update()
+
+    def export_png(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "طھطµط¯ظٹط±", "artwork.png", "PNG (*.png)"
+        )
+
+        if path:
+            self.canvas.export_png(path)
+
+    def _load_plugins(self):
+        pm = PluginManager(
+            os.path.join(BASE, "plugins"),
+            context={"register_tool": lambda name, key: None}
+        )
+
+        pm.load_all()
+        self._plugins = pm
+
+    def closeEvent(self, e):
+        if self.cam and self.cam.isRunning():
+            self.cam.stop()
+
+        e.accept()
+
+
+def main():
+    import sys
+
+    app = QApplication(sys.argv)
+    app.setLayoutDirection(Qt.RightToLeft)
+    app.setStyle("Fusion")
+
+    pal = app.palette()
+    pal.setColor(QPalette.Window, QColor("#0d1120"))
+    pal.setColor(QPalette.WindowText, QColor("#e8ecf8"))
+    pal.setColor(QPalette.Base, QColor("#131a2e"))
+    pal.setColor(QPalette.Text, QColor("#e8ecf8"))
+    pal.setColor(QPalette.Button, QColor("#1c2540"))
+    pal.setColor(QPalette.ButtonText, QColor("#e8ecf8"))
+    pal.setColor(QPalette.Highlight, QColor("#e63946"))
+
+    app.setPalette(pal)
+
+    w = MainWindow()
+    w.show()
+
+    return app.exec()
+
+
+# طھط´ط؛ظٹظ„ ط§ظ„طھط·ط¨ظٹظ‚ ط¹ظ†ط¯ ط§ط³طھط¯ط¹ط§ط، ط§ظ„ظ…ظ„ظپ ظƒط­ط²ظ…ط©
+if __name__ == "__main__":
+    main()
+
+
+========== khaled_studio\camera.py ==========
+# -*- coding: utf-8 -*-
+"""ط®ظٹط· ط§ظ„ظƒط§ظ…ظٹط±ط§: ط§ظ„طھظ‚ط§ط· ط§ظ„ط¥ط·ط§ط±ط§طھ + طھطھط¨ط¹ ط§ظ„ظٹط¯ ط¹ط¨ط± MediaPipe."""
+import os
+import numpy as np
+from PySide6.QtCore import QThread, Signal
+
+class CameraThread(QThread):
+    frame_ready = Signal(object)      # ط¥ط·ط§ط± ظ…ط¹ط§ظ„ط¬ (RGB numpy)
+    gesture = Signal(str)             # ط§ط³ظ… ط§ظ„ط¥ظٹظ…ط§ط،ط© ط§ظ„ظ…ظƒطھط´ظپط©
+    fingertip = Signal(tuple)         # (x, y) ظ†ط³ط¨ظٹ [0..1] ظ„ط±ط£ط³ ط§ظ„ط¥طµط¨ط¹
+    hand_detected = Signal(bool)
+    error = Signal(str)
+
+    def __init__(self, camera_index=0, parent=None):
+        super().__init__(parent)
+        self._running = True
+        self.camera_index = camera_index
+        self._smooth = None
+        self._mp_hands = None
+        self._hands = None
+
+    def _smooth_point(self, p, alpha=0.35):
+        if self._smooth is None:
+            self._smooth = np.array(p)
+        else:
+            self._smooth = alpha*np.array(p) + (1-alpha)*self._smooth
+        return tuple(self._smooth)
+
+    def run(self):
+        try:
+            import cv2
+            from mediapipe import solutions as mp
+        except ImportError as e:
+            self.error.emit(f"ظ…ظƒطھط¨ط§طھ ط§ظ„ظƒط§ظ…ظٹط±ط§ ط؛ظٹط± ظ…ط«ط¨طھط©: {e}")
+            return
+        self._mp_hands = mp
+        cap = cv2.VideoCapture(self.camera_index)
+        if not cap.isOpened():
+            self.error.emit("طھط¹ط°ط± ظپطھط­ ط§ظ„ظƒط§ظ…ظٹط±ط§. طھط£ظƒط¯ ظ…ظ† طھظˆطµظٹظ„ظ‡ط§ ظˆط¹ط¯ظ… ط§ط³طھط®ط¯ط§ظ…ظ‡ط§ ط¨طھط·ط¨ظٹظ‚ ط¢ط®ط±.")
+            return
+        self._hands = mp.Hands(max_num_hands=1, min_detection_confidence=0.6,
+                               min_tracking_confidence=0.5)
+        from .gestures import detect_gesture, TIP
+        while self._running:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frame = cv2.flip(frame, 1)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            res = self._hands.process(rgb)
+            found = res.multi_hand_landmarks is not None
+            self.hand_detected.emit(found)
+            if found:
+                lm = res.multi_hand_landmarks[0].landmark
+                tip = lm[TIP["index"]]
+                sx, sy = self._smooth_point((tip.x, tip.y))
+                self.fingertip.emit((sx, sy))
+                g = detect_gesture(lm)
+                if g:
+                    self.gesture.emit(g)
+                for l in res.multi_hand_landmarks:
+                    self._mp_hands.drawing_utils.draw_landmarks(
+                        rgb, l, self._mp_hands.HAND_CONNECTIONS)
+            self.frame_ready.emit(rgb)
+        cap.release()
+        self._hands.close()
+
+    def stop(self):
+        self._running = False
+        self.wait(2000)
+
+
+========== khaled_studio\audio.py ==========
+# -*- coding: utf-8 -*-
+"""ظ…ط¯ظٹط± ط§ظ„طµظˆطھ ط§ظ„ط§ط®طھظٹط§ط±ظٹ (ط£طµظˆط§طھ ط®ظپظٹظپط© + طھط­ظƒظ… ظƒط§ظ…ظ„)."""
+import os
+from PySide6.QtMultimedia import QSoundEffect
+from PySide6.QtCore import QUrl, QSettings
+
+ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+
+class AudioManager:
+    def __init__(self):
+        self.enabled = True
+        self.volume = 0.6
+        self._sounds = {}
+
+    def load(self):
+        p = os.path.join(ASSETS, "sounds", "click.wav")
+        if os.path.exists(p):
+            s = QSoundEffect()
+            s.setSource(QUrl.fromLocalFile(p))
+            s.setVolume(self.volume)
+            self._sounds["click"] = s
+
+    def play(self, name="click"):
+        if not self.enabled: return
+        s = self._sounds.get(name)
+        if s: s.play()
+
+    def set_enabled(self, v): self.enabled = v
+    def set_volume(self, v):
+        self.volume = v
+        for s in self._sounds.values(): s.setVolume(v)
+
+
+========== khaled_studio\gestures.py ==========
+# -*- coding: utf-8 -*-
+"""طھط¹ط±ظٹظپ ط§ظ„ط¥ظٹظ…ط§ط،ط§طھ ظˆظ…ط¹ط§ظ„ط¬طھظ‡ط§.
+
+ظƒظ„ ط¥ظٹظ…ط§ط،ط© = ط¯ط§ظ„ط© طھط£ط®ط° ظ†طھط§ط¦ط¬ MediaPipe Hands ظˆطھط¹ظٹط¯ ط­ط¯ط«ظ‹ط§ (ط§ط³ظ… ط§ظ„ط£ظ…ط±).
+ظٹظ…ظƒظ† ظ„ظ„ظ…ط³طھط®ط¯ظ… ط¥ط¹ط§ط¯ط© ط±ط¨ط· ط§ظ„ط¥ظٹظ…ط§ط،ط§طھ ظ…ظ† ط´ط§ط´ط© ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ.
+"""
+import math
+
+# ظپظ‡ط§ط±ط³ ط£طµط§ط¨ط¹ MediaPipe
+TIP = {"thumb":4, "index":8, "middle":12, "ring":16, "pinky":20}
+PIP = {"thumb":3, "index":6, "middle":10, "ring":14, "pinky":18}
+
+def _dist(a, b):
+    return math.hypot(a.x - b.x, a.y - b.y)
+
+def finger_extended(lm, finger):
+    return lm[TIP[finger]].y < lm[PIP[finger]].y - 0.02
+
+def detect_gesture(lm):
+    """ظٹط¹ظٹط¯ ط§ط³ظ… ط§ظ„ط¥ظٹظ…ط§ط،ط© ظ…ظ† 21 ظ†ظ‚ط·ط© ظ„ط§ظ†ط¯ ظ…ط§ط±ظƒ."""
+    ext = {f: finger_extended(lm, f) for f in ("index", "middle", "ring", "pinky")}
+    idx_tip, thb_tip = lm[TIP["index"]], lm[TIP["thumb"]]
+    pinch = _dist(idx_tip, thb_tip) < 0.05
+    only_index = ext["index"] and not (ext["middle"] or ext["ring"] or ext["pinky"])
+    peace = ext["index"] and ext["middle"] and not (ext["ring"] or ext["pinky"])
+    fist = not any(ext.values())
+    open_palm = all(ext.values())
+
+    if pinch:            return "pinch"        # ط§ظ„طھظ‚ط§ط· / طھط­ط¯ظٹط¯
+    if peace:            return "peace"        # طھط؛ظٹظٹط± ط§ظ„ظ„ظˆظ†
+    if fist:             return "fist"         # ظ…ط­ظˆ
+    if open_palm:        return "palm"         # طھط­ط±ظٹظƒ ط§ظ„ط´ظƒظ„
+    if only_index:       return "draw"         # ط±ط³ظ…
+    return None
+
+# ط±ط¨ط· ط§ظپطھط±ط§ط¶ظٹ ظ‚ط§ط¨ظ„ ظ„ظ„طھط®طµظٹطµ: ط¥ظٹظ…ط§ط،ط© -> ط£ظ…ط±
+DEFAULT_BINDINGS = {
+    "draw":  "ط£ط¯ط§ط© ط§ظ„ط±ط³ظ… ط§ظ„ط­ط±",
+    "pinch": "طھط­ط¯ظٹط¯/ط§ظ„طھظ‚ط§ط·",
+    "peace": "طھط؛ظٹظٹط± ط§ظ„ظ„ظˆظ†",
+    "fist":  "ظ…ط³ط­ ط¢ط®ط± ط®ط·",
+    "palm":  "طھط­ط±ظٹظƒ ط§ظ„ط´ظƒظ„",
+}
+
+
+========== khaled_studio\three_d.py ==========
+# -*- coding: utf-8 -*-
+"""ظ…ط³ط§ط­ط© ط§ظ„ط¹ظ…ظ„ ط«ظ„ط§ط«ظٹط© ط§ظ„ط£ط¨ط¹ط§ط¯ ط¨ط§ط³طھط®ط¯ط§ظ… pyqtgraph/OpenGL (ط­ظ‚ظٹظ‚ظٹ 3D)."""
+import numpy as np
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QColorDialog, QLabel, QSlider
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+
+SHAPES = {"ظ…ظƒط¹ط¨": "cube", "ظƒط±ط©": "sphere", "ظ‡ط±ظ…": "pyramid", "ط£ط³ط·ظˆط§ظ†ط©": "cylinder", "ظ…ط®ط±ظˆط·": "cone", "ظ…ط¬ط±ظ‘ط©": "galaxy"}
+
+class Scene3D(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items = []
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.shape_combo = QComboBox(); self.shape_combo.addItems(list(SHAPES))
+        add_btn = QPushButton("ط¥ط¶ط§ظپط© ظ„ظ„ظ…ط´ظ‡ط¯")
+        add_btn.clicked.connect(self.add_current)
+        color_btn = QPushButton("ظ„ظˆظ† ط§ظ„ظ…ط¬ط³ظ…")
+        color_btn.clicked.connect(self.pick_color)
+        bg_btn = QPushButton("ط®ظ„ظپظٹط©")
+        bg_btn.clicked.connect(self.pick_bg)
+        self.rot_slider = QSlider(Qt.Horizontal); self.rot_slider.setRange(0, 360); self.rot_slider.setValue(30)
+        self.rot_slider.valueChanged.connect(self.rotate_all)
+        bar.addWidget(QLabel("ط§ظ„ظ…ط¬ط³ظ…:")); bar.addWidget(self.shape_combo)
+        bar.addWidget(add_btn); bar.addWidget(color_btn); bar.addWidget(bg_btn)
+        bar.addWidget(QLabel("طھط¯ظˆظٹط±:")); bar.addWidget(self.rot_slider)
+        lay.addLayout(bar)
+        self.view_container = QWidget(); lay.addWidget(self.view_container, 1)
+        self._view = None
+        self._try_make_view()
+        self._bg = QColor("#0a0e1a")
+
+    # ظ†ظ†ط´ط¦ GLViewWidget ظپط¹ظ„ظٹظ‹ط§ط› ط¥ظ† ط؛ط§ط¨طھ ط§ظ„ظ…ظƒطھط¨ط© ظ†ط¹ط±ط¶ ط¨ط¯ظٹظ„ظ‹ط§ طµط§ط¯ظ‚ظ‹ط§
+    def _try_make_view(self):
+        try:
+            from pyqtgraph.opengl import GLViewWidget
+            from PySide6.QtWidgets import QVBoxLayout as _V
+            v = GLViewWidget()
+            v.setCameraPosition(distance=30)
+            _V(self.view_container).addWidget(v)
+            self._view = v
+        except Exception:
+            from PySide6.QtWidgets import QLabel
+            QLabel("ظ…ظƒطھط¨ط© OpenGL ط؛ظٹط± ظ…طھط§ط­ط© - ط«ط¨ظ‘طھ PyOpenGL ظˆpyqtgraph ظ„طھظپط¹ظٹظ„ ط§ظ„ظ…ط¹ط§ظٹظ†ط© ط«ظ„ط§ط«ظٹط© ط§ظ„ط£ط¨ط¹ط§ط¯",
+                   self.view_container)
+
+    def add_current(self):
+        if self._view is None: return
+        from pyqtgraph.opengl import MeshData, GLMeshItem
+        from pyqtgraph.opengl.MeshData import cylinder, sphere
+        kind = SHAPES[self.shape_combo.currentText()]
+        try:
+            if kind == "cube":
+                md = MeshData.cube(rows=4, cols=4, sizes=(3, 3, 3))
+            elif kind == "sphere":
+                md = sphere(rows=24, cols=24, radius=2.2)
+            elif kind == "cylinder":
+                md = cylinder(rows=24, cols=24, radius=[2.0, 2.0], length=5)
+            elif kind == "pyramid":
+                v = np.array([[0,0,3],[2,0,-2],[-2,0,-2],[0,2,-2],[0,-2,-2]], float)
+                f = np.array([[0,1,3],[0,3,2],[0,2,4],[0,4,1],[1,4,2],[1,2,3]])
+                md = MeshData(vertexes=v, faces=f)
+            elif kind == "cone":
+                md = cylinder(rows=24, cols=24, radius=[0.1, 2.2], length=5)
+            else:  # galaxy = ط­ظ„ط²ظˆظ† ظ†ظ‚ط·ظٹ
+                pts = []
+                for i in range(1200):
+                    t = i*0.12
+                    r = 0.12*t
+                    pts.append([r*math_cos(t), r*math_sin(t), 0.05*(i%7-3)])
+                from pyqtgraph.opengl import GLScatterPlotItem
+                it = GLScatterPlotItem(pos=np.array(pts, float),
+                                       color=(1, 0.8, 0.4, 1), size=3)
+                self._view.addItem(it); self._items.append(it); return
+            it = GLMeshItem(meshdata=md, smooth=True, color=(0.8, 0.3, 0.35, 1),
+                            shader="shaded", glOptions="opaque")
+            self._view.addItem(it)
+            self._items.append(it)
+        except Exception:
+            pass
+
+    def pick_color(self):
+        c = QColorDialog.getColor()
+        if c.isValid() and self._items:
+            try:
+                self._items[-1].setColor((c.redF(), c.greenF(), c.blueF(), 1))
+            except Exception:
+                pass
+
+    def pick_bg(self):
+        c = QColorDialog.getColor(self._bg)
+        if c.isValid():
+            self._bg = c
+            if self._view is not None:
+                try: self._view.setBackgroundColor((c.redF(), c.greenF(), c.blueF()))
+                except Exception: pass
+
+    def rotate_all(self, deg):
+        import math
+        for it in self._items:
+            try: it.rotate(2, 0, 1, 0)
+            except Exception: pass
+
+def math_cos(x): return __import__("math").cos(x)
+def math_sin(x): return __import__("math").sin(x)
+
+
+========== khaled_studio\plugins.py ==========
+# -*- coding: utf-8 -*-
+"""ظ†ط¸ط§ظ… ط§ظ„ط¥ط¶ط§ظپط§طھ: طھط­ظ…ظٹظ„ ظ…ظ„ظپط§طھ Python ظ…ظ† ظ…ط¬ظ„ط¯ plugins/ ظ…ط¹ ظˆط§ط¬ظ‡ط© ظ…ظˆط­ط¯ط©.
+
+ظƒظ„ ط¥ط¶ط§ظپط© طھط­ط¯ظ‘ط¯: meta = {"name":..., "version":...} ظˆط¯ط§ظ„ط© activate(app_context).
+"""
+import os, importlib.util, traceback
+
+class PluginManager:
+    def __init__(self, plugins_dir, context=None):
+        self.dir = plugins_dir
+        self.ctx = context or {}
+        self.loaded = []
+        self.errors = []
+
+    def load_all(self):
+        if not os.path.isdir(self.dir): return
+        for fn in sorted(os.listdir(self.dir)):
+            if not fn.endswith(".py") or fn.startswith("_"): continue
+            path = os.path.join(self.dir, fn)
+            name = fn[:-3]
+            try:
+                spec = importlib.util.spec_from_file_location(f"khaled_plugin_{name}", path)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                meta = getattr(mod, "meta", {"name": name, "version": "0.1"})
+                if hasattr(mod, "activate"):
+                    mod.activate(self.ctx)
+                self.loaded.append({"file": fn, "name": meta.get("name", name),
+                                    "version": meta.get("version", "?")})
+            except Exception:
+                self.errors.append({"file": fn, "trace": traceback.format_exc()})
+
+
+========== khaled_studio\canvas.py ==========
+# -*- coding: utf-8 -*-
+"""ظ„ظˆط­ط© ط§ظ„ط±ط³ظ… ط«ظ†ط§ط¦ظٹط© ط§ظ„ط£ط¨ط¹ط§ط¯ + ظ…ط­ط±ظƒ طھطµط­ظٹط­ ط§ظ„ط£ط´ظƒط§ظ„."""
+import math
+from PySide6.QtCore import Qt, QPointF, Signal
+from PySide6.QtGui import QPainter, QPen, QColor, QPixmap, QPainterPath, QFont, QFontDatabase
+from PySide6.QtWidgets import QWidget
+
+def fit_circle(points):
+    """ط£طµط؛ط± ظ…ط±ط¨ط¹ط§طھ: ط¥ط±ط¬ط§ط¹ (cx, cy, r) ط£ظˆ None."""
+    if len(points) < 8: return None
+    xs = [p.x() for p in points]; ys = [p.y() for p in points]
+    mx, my = sum(xs)/len(xs), sum(ys)/len(ys)
+    r = sum(math.hypot(x-mx, y-my) for x, y in zip(xs, ys))/len(xs)
+    if r < 10: return None
+    dev = sum(abs(math.hypot(x-mx, y-my)-r) for x, y in zip(xs, ys))/len(xs)
+    return (mx, my, r) if dev/r < 0.25 else None
+
+def fit_line(points):
+    """ظ‡ظ„ ط§ظ„ظ†ظ‚ط§ط· ط®ط· ظ…ط³طھظ‚ظٹظ…طں"""
+    if len(points) < 6: return None
+    p0, p1 = points[0], points[-1]
+    d = math.hypot(p1.x()-p0.x(), p1.y()-p0.y())
+    if d < 20: return None
+    dev = 0
+    for p in points[::max(1, len(points)//20)]:
+        dev += abs((p1.x()-p0.x())*(p0.y()-p.y) - (p0.x()-p.x())*(p1.y()-p0.y()))/d
+    return (p0, p1) if dev < 6 else None
+
+class DrawingCanvas(QWidget):
+    drawing_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(400, 300)
+        self.setMouseTracking(True)
+        self.color = QColor(230, 57, 70)
+        self.brush_size = 4
+        self.tool = "pen"            # pen | line | rect | circle | heart | star | flower | house | text | erase
+        self.strokes = []            # [{"points": [...], "color": QColor, "width": int, "shape": (kind, params)}]
+        self._current = None
+        self._start = None
+        self.background_color = QColor(15, 18, 34)
+        self.show_grid = False
+        self._font_id = None
+
+    # ---------- ط£ط¯ظˆط§طھ ----------
+    def set_tool(self, t): self.tool = t
+    def set_color(self, c): self.color = QColor(c)
+    def undo(self):
+        if self.strokes: self.strokes.pop(); self.update()
+    def redo(self):
+        # ظ†ط³ط®ط© ظ…ط¨ط³ط·ط©: ظ†ط¹ظٹط¯ ظپظ‚ط· ط¥ظ† ظ„ط¯ظٹظ†ط§ ط³ط¬ظ„ (ظٹظڈط®ط²ظ† ظپظٹ ط§ظ„ط¥طµط¯ط§ط±ط§طھ ط§ظ„ظ‚ط§ط¯ظ…ط©)
+        pass
+    def clear(self): self.strokes.clear(); self.update()
+
+    # ---------- ظ…ط³ط§ط± ط§ظ„ط´ظƒظ„ ----------
+    @staticmethod
+    def _heart_path(cx, cy, s):
+        path = QPainterPath()
+        for t in [i*0.05 for i in range(126)]:
+            x = 16*math.sin(t)**3
+            y = 13*math.cos(t)-5*math.cos(2*t)-2*math.cos(3*t)-math.cos(4*t)
+            pt = QPointF(cx + x*s, cy - y*s)
+            if t == 0: path.moveTo(pt)
+            else: path.lineTo(pt)
+        path.closeSubpath()
+        return path
+
+    @staticmethod
+    def _star_path(cx, cy, r_out, r_in, n=5):
+        path = QPainterPath()
+        pts = []
+        for i in range(2*n):
+            r = r_out if i % 2 == 0 else r_in
+            a = math.pi/2 + i*math.pi/n
+            pts.append(QPointF(cx + r*math.cos(a), cy - r*math.sin(a)))
+        path.moveTo(pts[0])
+        for p in pts[1:]: path.lineTo(p)
+        path.closeSubpath()
+        return path
+
+    @staticmethod
+    def _flower_path(cx, cy, r, petals=8):
+        path = QPainterPath()
+        for k in range(petals):
+            a = 2*math.pi*k/petals
+            pc = QPointF(cx + 0.6*r*math.cos(a), cy + 0.6*r*math.sin(a))
+            path.addEllipse(pc, 0.45*r, 0.22*r)
+        path.addEllipse(QPointF(cx, cy), 0.22*r, 0.22*r)
+        return path
+
+    @staticmethod
+    def _house_path(x, y, w, h):
+        path = QPainterPath()
+        path.addRect(x, y + h*0.35, w, h*0.65)
+        path.moveTo(x - w*0.08, y + h*0.38)
+        path.lineTo(x + w/2, y)
+        path.lineTo(x + w*1.08, y + h*0.38)
+        path.closeSubpath()
+        path.addRect(x + w*0.4, y + h*0.6, w*0.2, h*0.4)   # ط¨ط§ط¨
+        path.addRect(x + w*0.1, y + h*0.5, w*0.18, h*0.2)  # ظ†ط§ظپط°ط©
+        path.addRect(x + w*0.72, y + h*0.5, w*0.18, h*0.2)
+        return path
+
+    # ---------- ط±ط³ظ… ----------
+    def _stroke_shape(self, start, end):
+        tool = self.tool
+        if tool == "line":
+            return ("line", (start, end))
+        if tool == "rect":
+            return ("rect", (start, end))
+        if tool == "circle":
+            r = math.hypot(end.x()-start.x(), end.y()-start.y())/2
+            c = QPointF((start.x()+end.x())/2, (start.y()+end.y())/2)
+            return ("circle", (c, r))
+        if tool == "heart":
+            s = math.hypot(end.x()-start.x(), end.y()-start.y())/16
+            return ("heart", (start.x(), start.y(), s))
+        if tool == "star":
+            r = math.hypot(end.x()-start.x(), end.y()-start.y())
+            return ("star", (start.x(), start.y(), r, r*0.45))
+        if tool == "flower":
+            r = math.hypot(end.x()-start.x(), end.y()-start.y())
+            return ("flower", (start.x(), start.y(), r))
+        if tool == "house":
+            return ("house", (start.x(), start.y(), abs(end.x()-start.x()) or 80, abs(end.y()-start.y()) or 80))
+        return None
+
+    def _draw_stroke(self, p, stroke):
+        pen = QPen(stroke["color"], stroke["width"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        shape = stroke.get("shape")
+        pts = stroke["points"]
+        if shape:
+            kind, prm = shape
+            if kind == "line": p.drawLine(prm[0], prm[1])
+            elif kind == "rect": p.drawRect(QRectF(prm[0], prm[1]).normalized())
+            elif kind == "circle": p.drawEllipse(prm[0], prm[1], prm[1])
+            elif kind == "heart": p.drawPath(self._heart_path(*prm))
+            elif kind == "star": p.drawPath(self._star_path(*prm))
+            elif kind == "flower": p.drawPath(self._flower_path(*prm))
+            elif kind == "house": p.drawPath(self._house_path(*prm))
+            elif kind == "text":
+                p.setFont(QFont("Arial", prm[2]))
+                p.drawText(QPointF(prm[0], prm[1]), prm[3])
+            return
+        if stroke["tool"] == "erase":
+            p.setPen(QPen(self.background_color, stroke["width"]*3, Qt.SolidLine, Qt.RoundCap))
+        for i in range(1, len(pts)):
+            p.drawLine(pts[i-1], pts[i])
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), self.background_color)
+        if self.show_grid:
+            p.setPen(QPen(QColor(255,255,255,18), 1))
+            for x in range(0, self.width(), 40): p.drawLine(x, 0, x, self.height())
+            for y in range(0, self.height(), 40): p.drawLine(0, y, self.width(), y)
+        for s in self.strokes:
+            self._draw_stroke(p, s)
+        if self._current:
+            self._draw_stroke(p, self._current)
+        p.end()
+
+    # ---------- ط¥ط¯ط®ط§ظ„ ط§ظ„ظ…ط§ظˆط³ ----------
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton: return
+        pos = e.position()
+        if self.tool == "text": return
+        self._start = pos
+        if self.tool in ("pen", "erase"):
+            self._current = {"points":[pos], "color":QColor(self.color),
+                             "width":self.brush_size, "tool":self.tool}
+        else:
+            self._current = {"points":[pos], "color":QColor(self.color),
+                             "width":self.brush_size, "tool":self.tool,
+                             "shape":self._stroke_shape(pos, pos)}
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self._current is None: return
+        pos = e.position()
+        if self.tool in ("pen", "erase"):
+            self._current["points"].append(pos)
+        else:
+            self._current["shape"] = self._stroke_shape(self._start, pos)
+            self._current["points"] = [self._start, pos]
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._current is None: return
+        pos = e.position()
+        if self.tool in ("pen", "erase"):
+            self._current["points"].append(pos)
+            c = fit_circle(self._current["points"])
+            if self.tool == "pen" and c and len(self._current["points"]) > 25:
+                self._current["shape"] = ("circle", (QPointF(c[0], c[1]), c[2]))
+        else:
+            self._current["shape"] = self._stroke_shape(self._start, pos)
+        self.strokes.append(self._current)
+        self._current = None
+        self.drawing_changed.emit()
+        self.update()
+
+    # ---------- ط±ط³ظ… ظ…ظ† ط§ظ„ظƒط§ظ…ظٹط±ط§ ----------
+    def add_point_from_air(self, nx, ny):
+        """ط¥ط¶ط§ظپط© ظ†ظ‚ط·ط© ظ…ظ† ط¥ظٹظ…ط§ط،ط© ط§ظ„ط¥طµط¨ط¹ (ط¥ط­ط¯ط§ط«ظٹط§طھ ظ†ط³ط¨ظٹط© 0..1)."""
+        pos = QPointF(nx*self.width(), ny*self.height())
+        if self._current is None:
+            self._current = {"points":[pos], "color":QColor(self.color),
+                             "width":self.brush_size, "tool":"pen"}
+        else:
+            self._current["points"].append(pos)
+        self.update()
+
+    def finish_air_stroke(self):
+        if self._current:
+            self.strokes.append(self._current)
+            c = fit_circle(self._current["points"])
+            if c and len(self._current["points"]) > 25:
+                self.strokes[-1]["shape"] = ("circle", (QPointF(c[0], c[1]), c[2]))
+            self._current = None
+            self.drawing_changed.emit()
+            self.update()
+
+    def add_text(self, x, y, text, size=48):
+        self.strokes.append({"points":[QPointF(x, y)], "color":QColor(self.color),
+                             "width":1, "tool":"text",
+                             "shape":("text", (x, y, size, text))})
+        self.drawing_changed.emit()
+        self.update()
+
+    def export_png(self, path):
+        pm = QPixmap(self.size())
+        self.render(pm)
+        pm.save(path, "PNG")
+
+
+========== khaled_studio\assets_manager.py ==========
+# -*- coding: utf-8 -*-
+"""ظ…ظƒطھط¨ط© ط§ظ„طھطµط§ظ…ظٹظ… ط§ظ„ظ‚ط§ط¨ظ„ط© ظ„ظ„طھظˆط³ط¹.
+
+ط§ظ„ظ‡ظٹظƒظ„ ظٹط¯ط¹ظ… ط¹ط´ط±ط§طھ ط§ظ„ط¢ظ„ط§ظپ ظ…ظ† ط§ظ„ط¹ظ†ط§طµط±: ظƒظ„ طھطµظ…ظٹظ… ط¹ط¨ط§ط±ط© ط¹ظ† ظˆطµظپ ط¨ط±ظ…ط¬ظٹ (generator)
+ظٹظˆظ„ظژظ‘ط¯ ط¹ظ†ط¯ ط§ظ„ط­ط§ط¬ط©طŒ ط¨ط§ظ„ط¥ط¶ط§ظپط© ط¥ظ„ظ‰ ط£طµظˆظ„ ط®ط§ط±ط¬ظٹط© ظٹظ…ظƒظ† ط¥ط¶ط§ظپطھظ‡ط§ ظپظٹ assets/designs.
+ظ„ط§ ظ†ط¯ظ‘ط¹ظٹ ط¹ط¯ط¯ظ‹ط§ ط؛ظٹط± ظ…ظˆط¬ظˆط¯ ظپط¹ظ„ظٹظ‹ط§: count_items() ظٹط­ط³ط¨ ط§ظ„ط¹ط¯ط¯ ط§ظ„ط­ظ‚ظٹظ‚ظٹ.
+"""
+import math, os, json
+
+ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+
+CATEGORIES = {
+    "romance":      {"title_ar": "ط§ظ„ط­ط¨ ظˆط§ظ„ط±ظˆظ…ط§ظ†ط³ظٹط©",   "items": ["ظ‚ظ„ط¨ ظ…طھظˆظ‡ط¬","ظ‚ظ„ط¨ ط«ظ„ط§ط«ظٹ ط§ظ„ط£ط¨ط¹ط§ط¯","ظˆط±ط¯ط© ط­ظ…ط±ط§ط،","ط¨ط§ظ‚ط© ظˆط±ظˆط¯","ط®ط§طھظ… ظˆط­ط¨ط© ظ…ط§ط³","ط´ظ…ظˆط¹ ط±ظˆظ…ط§ظ†ط³ظٹط©","ظˆط±ط¯ط© ظ…طھط³ط§ظ‚ط·ط©","ظ‚ظ„ط¨ط§ظ† ظ…طھط´ط§ط¨ظƒط§ظ†","ظ‡ط¯ظٹط© ظ…ط²ط®ط±ظپط©","ظ…ط´ظ‡ط¯ ط؛ط±ظˆط¨ ط±ظˆظ…ط§ظ†ط³ظٹ"]},
+    "flowers":      {"title_ar": "ط§ظ„ط²ظ‡ظˆط± ظˆط§ظ„ط·ط¨ظٹط¹ط©",    "items": ["ظˆط±ط¯ط© ط­ظ…ط±ط§ط،","ظˆط±ط¯ط© ط¨ظٹط¶ط§ط،","ظˆط±ط¯ط© طµظپط±ط§ط،","ظٹط§ط³ظ…ظٹظ†","طھظˆظ„ظٹط¨","ط²ظ‡ط±ط© ظƒط±ط²","ط­ط¯ظٹظ‚ط© ط²ظ‡ظˆط±","ط´ط¬ط±ط© ظ…ظˆط³ظ…ظٹط©","ظپط±ط§ط´ط© ظ…ظ„ظˆظ†ط©","ط£ظˆط±ط§ظ‚ ظ†ط¨ط§طھظٹط©","ط¨طھظ„ط§طھ ظ…طھط³ط§ظ‚ط·ط©"]},
+    "names":        {"title_ar": "ط§ظ„ط£ط³ظ…ط§ط، ظˆط§ظ„ط²ط®ط§ط±ظپ",   "items": ["ط§ط³ظ… ظ…ط²ط®ط±ظپ ط¨ط§ظ„ط°ظ‡ط¨","ط§ط³ظ… ظ…ط­ط§ط· ط¨ط§ظ„ظˆط±ظˆط¯","ط§ط³ظ… ظ…ط¹ ط§ظ„ظپط±ط§ط´ط§طھ","ط§ط³ظ… ظ…ط¶ظٹط،","ط§ط³ظ… ظپط¶ط§ط¦ظٹ","ط§ط³ظ… ط«ظ„ط§ط«ظٹ ط§ظ„ط£ط¨ط¹ط§ط¯"]},
+    "space":        {"title_ar": "ط§ظ„ظپط¶ط§ط، ظˆط§ظ„ظƒظˆظ†",      "items": ["ظƒظˆظƒط¨ ط²ط­ظ„","ظƒظˆظƒط¨ ط§ظ„ط£ط±ط¶","ظ…ط¬ط±ظ‘ط© ط­ظ„ط²ظˆظ†ظٹط©","ظ†ط¬ظ… ظ…طھظ„ط£ظ„ط¦","ظ…ط°ظ†ظ‘ط¨","ط³ط¯ظٹظ… ظ…ظ„ظˆظ‘ظ†","ط«ظ‚ط¨ ط£ط³ظˆط¯","ظ…ط¯ط§ط± ظƒظˆط§ظƒط¨","ط´ظ‡ط§ط¨","طµط§ط¹ظ‚ط© ظپط¶ط§ط¦ظٹط©"]},
+    "cars":         {"title_ar": "ط§ظ„ط³ظٹط§ط±ط§طھ ظˆط§ظ„ظ…ط±ظƒط¨ط§طھ", "items": ["ط³ظٹط§ط±ط© ط±ظٹط§ط¶ظٹط©","ط³ظٹط§ط±ط© ظپط§ط®ط±ط©","ط³ظٹط§ط±ط© ظ…ط³طھظ‚ط¨ظ„ظٹط©","ط¯ط±ط§ط¬ط© ظ†ط§ط±ظٹط©","ط·ط§ط¦ط±ط© ظ†ظپط§ط«ط©","ط³ظٹط§ط±ط© ط«ظ„ط§ط«ظٹط© ط§ظ„ط£ط¨ط¹ط§ط¯"]},
+    "people":       {"title_ar": "ط§ظ„ط¥ظ†ط³ط§ظ† ظˆط§ظ„ط´ط®طµظٹط§طھ",  "items": ["ط±ط¬ظ„ ظپظ†ظٹ","ط§ظ…ط±ط£ط© ظپظ†ظٹط©","ط´ط®طµظٹط© ظƒط±طھظˆظ†ظٹط©","ظ†ظ…ظˆط°ط¬ ط¨ط´ط±ظٹ ط«ظ„ط§ط«ظٹ ط§ظ„ط£ط¨ط¹ط§ط¯"]},
+    "buildings":    {"title_ar": "ط§ظ„ظ‡ظ†ط¯ط³ط© ظˆط§ظ„ظ…ط¨ط§ظ†ظٹ",   "items": ["ظ…ظ†ط²ظ„ ط¹طµط±ظٹ","ط¹ظ…ط§ط±ط© ط³ظƒظ†ظٹط©","ط¨ط±ط¬ ط´ط§ظ‡ظ‚","ظ‚طµط± ظپط§ط®ط±","ط¬ط³ط± ظ…ط¹ظ„ظ‚","ط؛ط±ظپط© ط¯ط§ط®ظ„ظٹط©","ط­ط¯ظٹظ‚ط© ظ…ط¹ظ…ط§ط±ظٹط©"]},
+    "shapes":       {"title_ar": "ط§ظ„ط£ط´ظƒط§ظ„ ط§ظ„ظپظ†ظٹط©",     "items": ["ظ‚ظ„ط¨ ظ‡ظ†ط¯ط³ظٹ","ظ†ط¬ظ…ط© ط®ظ…ط§ط³ظٹط©","ط­ظ„ط²ظˆظ† ط°ظ‡ط¨ظٹ","ظ…ظƒط¹ط¨","ظƒط±ط©","ظ‡ط±ظ…","ط´ظƒظ„ ظ‡ظ†ط¯ط³ظٹ ظ…ط±ظƒظ‘ط¨","ظپط±ط§ظƒطھط§ظ„"]},
+    "backgrounds":  {"title_ar": "ط§ظ„ط®ظ„ظپظٹط§طھ",           "items": ["ط®ظ„ظپظٹط© ط±ظˆظ…ط§ظ†ط³ظٹط©","ط®ظ„ظپظٹط© ظپط§ط®ط±ط©","ط®ظ„ظپظٹط© ظپط¶ط§ط¦ظٹط©","ط®ظ„ظپظٹط© ط·ط¨ظٹط¹ظٹط©","ط®ظ„ظپظٹط© ظ„ظٹظ„ظٹط©","ط®ظ„ظپظٹط© ظ…ط¶ظٹط¦ط© ظ…طھط­ط±ظƒط©"]},
+    "effects":      {"title_ar": "ط§ظ„ظ…ط¤ط«ط±ط§طھ ط§ظ„ط¨طµط±ظٹط©",   "items": ["ط¬ط³ظٹظ…ط§طھ ظ…طھظˆظ‡ط¬ط©","ط´ط±ط§ط±ط§طھ","ط¯ط®ط§ظ†","ط¶ط¨ط§ط¨","طµظˆط§ط¹ظ‚","ط§ظ†ط¹ظƒط§ط³ط§طھ","ط¸ظ„ط§ظ„ ط³ظٹظ†ظ…ط§ط¦ظٹط©","ط°ظ‡ط¨","ظپط¶ط©","ط¨ظ„ظ‘ظˆط±"]},
+    "occasions":    {"title_ar": "ط§ظ„ظ…ظ†ط§ط³ط¨ط§طھ ظˆط§ظ„ظ‡ط¯ط§ظٹط§", "items": ["ط¨ط·ط§ظ‚ط© ط¹ظٹط¯ ظ…ظٹظ„ط§ط¯","طھظ‡ظ†ط¦ط© ظ…ط²ط®ط±ظپط©","ط¨ط·ط§ظ‚ط© ظ‡ط¯ظٹط©","ط¨ط·ط§ظ‚ط© ط²ظپط§ظپ"]},
+    "creative":     {"title_ar": "ط§ظ„ط¥ط¨ط¯ط§ط¹ ط§ظ„ط­ط±",       "items": ["ظ„ظˆط­ط© ط­ط±ط©","ظ…ط²ظٹط¬ ظپظ†ظٹ"]},
+}
+
+def count_items():
+    """ط§ظ„ط¹ط¯ط¯ ط§ظ„ط­ظ‚ظٹظ‚ظٹ ط§ظ„ظپط¹ظ„ظٹ ظ„ظ„ط¹ظ†ط§طµط± ط§ظ„ظ…ط¹ط±ظ‘ظپط© ط­ط§ظ„ظٹظ‹ط§."""
+    return sum(len(c["items"]) for c in CATEGORIES.values())
+
+def load_external_designs():
+    """طھط­ظ…ظٹظ„ طھطµط§ظ…ظٹظ… ط¥ط¶ط§ظپظٹط© ظ…ظ† assets/designs/*.json ط¹ظ†ط¯ ظˆط¬ظˆط¯ظ‡ط§."""
+    d = os.path.join(ASSETS, "designs")
+    out = []
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            if fn.endswith(".json"):
+                try:
+                    with open(os.path.join(d, fn), encoding="utf-8") as f:
+                        data = json.load(f)
+                    out.append(data)
+                except Exception:
+                    pass
+    return out
+
+def all_items():
+    items = []
+    for cat, c in CATEGORIES.items():
+        for name in c["items"]:
+            items.append({"category": cat, "category_ar": c["title_ar"], "name": name})
+    return items
+
+def search(query):
+    q = query.strip().lower()
+    if not q:
+        return all_items()
+    return [i for i in all_items() if q in i["name"].lower() or q in i["category_ar"]]
+

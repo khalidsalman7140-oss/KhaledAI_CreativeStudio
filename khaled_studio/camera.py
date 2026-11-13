@@ -1,13 +1,16 @@
+
 # -*- coding: utf-8 -*-
-"""خيط الكاميرا: التقاط الإطارات + تتبع اليد عبر MediaPipe."""
-import os
+"""خيط الكاميرا: التقاط الإطارات وتتبع اليد عبر MediaPipe."""
+
+import time
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+
 class CameraThread(QThread):
-    frame_ready = Signal(object)      # إطار معالج (RGB numpy)
-    gesture = Signal(str)             # اسم الإيماءة المكتشفة
-    fingertip = Signal(tuple)         # (x, y) نسبي [0..1] لرأس الإصبع
+    frame_ready = Signal(object)
+    gesture = Signal(str)
+    fingertip = Signal(tuple)
     hand_detected = Signal(bool)
     error = Signal(str)
 
@@ -16,55 +19,146 @@ class CameraThread(QThread):
         self._running = True
         self.camera_index = camera_index
         self._smooth = None
-        self._mp_hands = None
         self._hands = None
+        self._capture = None
 
-    def _smooth_point(self, p, alpha=0.35):
+    def _smooth_point(self, point, alpha=0.35):
+        current = np.array(point, dtype=float)
+
         if self._smooth is None:
-            self._smooth = np.array(p)
+            self._smooth = current
         else:
-            self._smooth = alpha*np.array(p) + (1-alpha)*self._smooth
-        return tuple(self._smooth)
+            self._smooth = (
+                alpha * current
+                + (1 - alpha) * self._smooth
+            )
+
+        return tuple(self._smooth.tolist())
 
     def run(self):
+        cap = None
+        hands = None
+
         try:
             import cv2
-            from mediapipe import solutions as mp
-        except ImportError as e:
-            self.error.emit(f"مكتبات الكاميرا غير مثبتة: {e}")
-            return
-        self._mp_hands = mp
-        cap = cv2.VideoCapture(self.camera_index)
-        if not cap.isOpened():
-            self.error.emit("تعذر فتح الكاميرا. تأكد من توصيلها وعدم استخدامها بتطبيق آخر.")
-            return
-        self._hands = mp.Hands(max_num_hands=1, min_detection_confidence=0.6,
-                               min_tracking_confidence=0.5)
-        from .gestures import detect_gesture, TIP
-        while self._running:
-            ok, frame = cap.read()
-            if not ok:
-                continue
-            frame = cv2.flip(frame, 1)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            res = self._hands.process(rgb)
-            found = res.multi_hand_landmarks is not None
-            self.hand_detected.emit(found)
-            if found:
-                lm = res.multi_hand_landmarks[0].landmark
-                tip = lm[TIP["index"]]
-                sx, sy = self._smooth_point((tip.x, tip.y))
-                self.fingertip.emit((sx, sy))
-                g = detect_gesture(lm)
-                if g:
-                    self.gesture.emit(g)
-                for l in res.multi_hand_landmarks:
-                    self._mp_hands.drawing_utils.draw_landmarks(
-                        rgb, l, self._mp_hands.HAND_CONNECTIONS)
-            self.frame_ready.emit(rgb)
-        cap.release()
-        self._hands.close()
+            import mediapipe as mp
+
+            # واجهة MediaPipe الصحيحة
+            hands_api = mp.solutions.hands
+            drawing_utils = mp.solutions.drawing_utils
+
+            from .gestures import detect_gesture, TIP
+
+            # فتح الكاميرا
+            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(self.camera_index)
+
+            if not cap.isOpened():
+                self.error.emit(
+                    "تعذر فتح الكاميرا. تأكد من توصيلها "
+                    "وعدم استخدامها في تطبيق آخر."
+                )
+                return
+
+            self._capture = cap
+
+            # تقليل حجم الإطارات لتحسين الأداء
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+            hands = hands_api.Hands(
+                static_image_mode=False,
+                max_num_hands=1,
+                model_complexity=1,
+                min_detection_confidence=0.6,
+                min_tracking_confidence=0.5
+            )
+
+            self._hands = hands
+            self._smooth = None
+
+            while self._running:
+                ok, frame = cap.read()
+
+                if not ok:
+                    time.sleep(0.02)
+                    continue
+
+                frame = cv2.flip(frame, 1)
+                rgb = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_BGR2RGB
+                )
+
+                # معالجة اليد
+                result = hands.process(rgb)
+
+                found = bool(result.multi_hand_landmarks)
+
+                self.hand_detected.emit(found)
+
+                if found:
+                    landmarks = (
+                        result.multi_hand_landmarks[0].landmark
+                    )
+
+                    # تتبع رأس السبابة
+                    tip = landmarks[TIP["index"]]
+
+                    smooth_x, smooth_y = self._smooth_point(
+                        (tip.x, tip.y)
+                    )
+
+                    self.fingertip.emit(
+                        (smooth_x, smooth_y)
+                    )
+
+                    # اكتشاف الإيماءة
+                    detected = detect_gesture(landmarks)
+
+                    if detected:
+                        self.gesture.emit(detected)
+
+                    # رسم نقاط اليد واتصالاتها
+                    for hand_landmarks in result.multi_hand_landmarks:
+                        drawing_utils.draw_landmarks(
+                            rgb,
+                            hand_landmarks,
+                            hands_api.HAND_CONNECTIONS
+                        )
+
+                else:
+                    self._smooth = None
+
+                self.frame_ready.emit(rgb)
+
+        except Exception as exc:
+            self.error.emit(
+                f"حدث خطأ أثناء تشغيل الكاميرا: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+        finally:
+            if hands is not None:
+                try:
+                    hands.close()
+                except Exception:
+                    pass
+
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+            self._hands = None
+            self._capture = None
 
     def stop(self):
         self._running = False
-        self.wait(2000)
+
+        if self.isRunning():
+            self.wait(3000)
